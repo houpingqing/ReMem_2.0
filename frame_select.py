@@ -1,3 +1,4 @@
+import argparse
 import torch
 import torch.nn as nn
 import numpy as np
@@ -55,7 +56,7 @@ class MemoryQueryExpander(nn.Module):
         return self.norm(E_q_prime + E_q) # [1, d_model]
 
 
-def finch_cluster(pooled_image, text_guide_idx, simlarity_score, max_frames_to_select=64):
+def finch_cluster(pooled_image, text_guide_idx, simlarity_score, max_frames_to_select=32):
 
     pooled_image = pooled_image.detach().cpu().numpy()
     c, num_clust, _ = FINCH(pooled_image, verbose=False, tw_finch=True)
@@ -195,7 +196,7 @@ def graph_reasoning(query_feat, graph_nodes, adj_matrix, steps=2):
     return current_activation
 
 
-def worker(rank, world_size, shard_paths, output_path, MODEL_NAME, video_root):
+def worker(rank, world_size, shard_paths, output_path, MODEL_NAME, video_root, num_frames):
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
     clip_model = CLIPDoubleTower(model_name=MODEL_NAME)
@@ -250,16 +251,25 @@ def worker(rank, world_size, shard_paths, output_path, MODEL_NAME, video_root):
         node_importance = graph_reasoning(question_tokens, graph_nodes, adj_matrix)
         mem_sim_all = torch.matmul(image_tokens, graph_nodes.T)
         weighted_scores = torch.sum(mem_sim_all * node_importance, dim=1)
-        final_scores = alpha * torch.tensor(cos, device=weighted_scores.device) + (1 - alpha) * weighted_scores
-        num_top = 150
+        cos = cos.detach().to(device=weighted_scores.device)
+        final_scores = alpha * cos + (1 - alpha) * weighted_scores
+        # Short videos sampled at 1 FPS can contain fewer than 150 frames.
+        # Keep the official 150-candidate setting when available, otherwise
+        # use every available scored frame instead of failing in torch.topk.
+        num_top = min(150, final_scores.numel())
         topk = torch.topk(final_scores, k=num_top)
         top_indices = topk.indices
-        finch_clust_idx = finch_cluster(image_pooled[top_indices], top_indices, final_scores[top_indices], 64)
+        finch_clust_idx = finch_cluster(
+            image_pooled[top_indices],
+            top_indices,
+            final_scores[top_indices],
+            num_frames,
+        )
         selected_indices = finch_clust_idx.tolist()
-        if len(selected_indices) < 64:
+        if len(selected_indices) < num_frames:
             already = set(selected_indices)
             pad_candidates = [i for i in torch.topk(final_scores, k=len(final_scores)).indices.tolist() if i not in already]
-            need = 64 - len(selected_indices)
+            need = num_frames - len(selected_indices)
             selected_indices += pad_candidates[:need]
         selected_frame_ids = [frames_id[i] for i in selected_indices]
         sorted_frame_ids = sorted([float(i) for i in selected_frame_ids])
@@ -276,15 +286,32 @@ def worker(rank, world_size, shard_paths, output_path, MODEL_NAME, video_root):
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
-    label_path = "./VideoMME/val_qa.json"
-    video_root = './VideoMME/videos'
-    output_path = "./VideoMME/val_qa_selected.json"
-    MODEL_NAME = "openai/clip-vit-large-patch14-336"
+    parser = argparse.ArgumentParser(description="Select ReMem keyframes from an annotation JSON")
+    parser.add_argument("--label-path", default="./VideoMME/val_qa.json")
+    parser.add_argument("--video-root", default="./VideoMME/videos")
+    parser.add_argument("--output-path", default="./VideoMME/val_qa_selected.json")
+    parser.add_argument("--clip-model", default="openai/clip-vit-large-patch14-336")
+    parser.add_argument(
+        "--num-frames",
+        type=int,
+        default=32,
+        help="Number of selected frames per question (32 for Qwen2/3-VL, 64 for LLaVA-Video)",
+    )
+    args = parser.parse_args()
+
+    label_path = args.label_path
+    video_root = args.video_root
+    output_path = args.output_path
+    MODEL_NAME = args.clip_model
+    if args.num_frames <= 0:
+        parser.error("--num-frames must be positive")
     with open(label_path,'r') as f:
         datas = json.load(f)
 
     world_size = torch.cuda.device_count()
-    shard_dir = f"{output_path}.shards"
+    # Keep shard layouts separate when rerunning with a different GPU count.
+    # For example, a failed 8-GPU run must not be reused by a 4-GPU rerun.
+    shard_dir = f"{output_path}.shards.{world_size}gpu"
     os.makedirs(shard_dir, exist_ok=True)
     shard_paths = []
     for rank in range(world_size):
@@ -301,7 +328,11 @@ if __name__ == "__main__":
     del datas
     gc.collect()
 
-    mp.spawn(worker, args=(world_size, shard_paths, output_path, MODEL_NAME, video_root), nprocs=world_size)
+    mp.spawn(
+        worker,
+        args=(world_size, shard_paths, output_path, MODEL_NAME, video_root, args.num_frames),
+        nprocs=world_size,
+    )
 
     merged = []
     for rank in range(world_size):

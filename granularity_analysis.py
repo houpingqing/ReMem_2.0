@@ -1,7 +1,30 @@
+import json
+import os
+
 import openai
 
-def classify_question(question, api_key):
-    client = openai.OpenAI(api_key=api_key)
+
+def _build_client(api_key=None, base_url=None, timeout=90.0, max_retries=2):
+    kwargs = {
+        "api_key": api_key or os.getenv("OPENAI_API_KEY", "EMPTY"),
+        "timeout": timeout,
+        "max_retries": max_retries,
+    }
+    resolved_base_url = base_url or os.getenv("REMEM_LLM_BASE_URL")
+    if resolved_base_url:
+        kwargs["base_url"] = resolved_base_url
+    return openai.OpenAI(**kwargs)
+
+
+def classify_question(
+    question,
+    api_key=None,
+    model=None,
+    base_url=None,
+    extra_body=None,
+    client=None,
+):
+    client = client or _build_client(api_key, base_url)
     prompt = f"""You are an expert video understanding assistant. Your task is to analyze the **Temporal Granularity** required to answer the user's question.
     Output a continuous float value between 0.0 and 1.0, representing the degree of "Short-term vs. Long-term" focus.
     Definitions and reference anchors (You may output ANY float value in between):
@@ -22,10 +45,16 @@ Please generate the degree value of "Short-term vs. Long-term" for this query.
 Question: {question}
 Provide your response in the form of a float value between 0.0 and 1.0:
 """
-    response = client.chat.completions.create(
-        model="gpt-4o",
-        messages=[{"role": "user", "content": prompt}]
-    )
+    request = {
+        "model": model or os.getenv("REMEM_LLM_MODEL", "gpt-4o"),
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if extra_body is None:
+        raw_extra_body = os.getenv("REMEM_EXTRA_BODY_JSON")
+        extra_body = json.loads(raw_extra_body) if raw_extra_body else None
+    if extra_body:
+        request["extra_body"] = extra_body
+    response = client.chat.completions.create(**request)
     content = response.choices[0].message.content.strip()
 
     if content.startswith("```python"):
