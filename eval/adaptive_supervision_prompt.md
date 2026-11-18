@@ -26,7 +26,7 @@
 5. 每一模块都需要开发集对照及保留验证，输出逐题修正/损失、粒度分组、耗时/候选量；适用时报告四个总指标。只实现选帧不等于该实验通过。指标下降或收益不可靠时停在该模块分析，不直接把负提升模块累积到后续。已经负提升的配置及参数不能反复用全测试集挑最好结果。
 6. 新代码优先写独立入口或模块；当前任务仍在运行时不得更改其导入依赖。B0 结束前尤其不能改动任何冻结 .py 文件。改动可提交在实验分支，保留基线分支指针。只提交明确的源码和文档，不提交数据、缓存、密钥或大模型。
 7. 启动新任务前只使用当前空闲的授权 GPU，优先 0,1,2,3；忙则记录等待。保持四进程评测协议；不得占用别人正在使用的卡。任何降级硬件配置的实验差异要记录，不能悄悄换卡或改进程数。
-8. 长任务用独立进程会话运行并把 stdout/stderr 写入阶段日志，使本轮结束后继续运行；新任务必须写 `status.json`，至少包含 `stage`、`status`、`runner_pid`、日志路径、开始时间。必须检测子进程退出并记录失败/通过，不能仅凭文件存在判断成功。阶段状态建议为 selecting/evaluating/running/passed/failed。
+8. 长任务必须通过持久检查器的启动队列托管，禁止直接用当前 Codex shell 工具、PTY、nohup 或后台符号启动。已观察到审查会话内启动的评测在会话结束附近中断，留下假运行状态。提交新任务时写一个唯一的 `results/adaptive_granularity_v1/jobs/<job_id>.request.json`，格式为 `{"stage":"B0","argv":["/mnt/d/miniconda3/envs/remem/bin/python","/mnt/d/hpq/ReMem_2.0/eval/run_adaptive_b0_evaluation.py","--gpus","0,1,2,3","--output-name","evaluation_retry_002"],"stage_dir":"/mnt/d/hpq/ReMem_2.0/results/adaptive_granularity_v1/B0/evaluation_retry_002","stdout":"/mnt/d/hpq/ReMem_2.0/results/adaptive_granularity_v1/B0/evaluation_retry_002_launcher.log"}`。路径与尝试号按阶段调整。检查器在本次审查结束后独立启动，生成 `.receipt.json`，记录真实 PID 并等待真实退出。检查已有请求和 receipt，禁止重复提交。新运行器必须写 `status.json`，至少含 stage、status、runner_pid、日志路径和开始时间。需要修复任务时本轮就分析并准备修复/新请求，不空等下一次；长任务运行正常时才等待下次半小时检查。不得只凭旧 status.json 声称进程存活。
 9. 每个尝试使用独立目录，例如 `E1/attempt_001/`；返回当前实际使用的目录。保存参数、输入及代码哈希、适配器版本、GPU 映射和产物。清理无用临时验证文件，正式证据保留。
 10. 更新总方案的阶段进度、结果链接、偏离原因和对照设计。不可因调度约定而停止已授权工作；需要外部输入或有无法自动解决的阻塞时返回 blocked 并解释所缺信息。
 

@@ -211,6 +211,7 @@ fallback_reason, elapsed_seconds
 - 2026-11-18：用户授权开始实验。创建 `experiment/adaptive-granularity-v1` 分支，新增 B0 独立运行器 `eval/run_adaptive_b0.py`。B0 使用前四张空闲卡重新生成全部 2700 题，结束后自动按问题 ID 严格核对所有字段；失败停在 B0，通过后才允许推进 E1。输出目录 `results/adaptive_granularity_v1/B0/`，不复用旧分片，不持续监听。
 - 2026-11-18：用户追加半小时检查与自动推进授权，替代上一条中的不监听安排。新增 `eval/supervise_adaptive_experiments.py` 和执行约定 `eval/adaptive_supervision_prompt.md`；启动时做一次检查，随后每 1800 秒检查一次。正常运行则等待下一次；通过则实施、验证并启动下一阶段；失败或负提升则留在当前阶段分析与修正。检查日志 `results/adaptive_granularity_v1/supervision.log`，状态及下次检查时间见 `supervision_state.json`。阻塞或全流程完成时停止调度并写明原因。
 - 2026-11-18：用户确认 B0 需同时重选帧并重新评测。新增 `eval/run_adaptive_b0_evaluation.py`，使用 B0 新生成 JSON 重跑 Qwen 回答；`comparison.json` 仅为选帧门槛，整体通过以新评测生成的 `acceptance.json` 为准。此前只核对选帧的自动推进条件已修正。
+- 2026-11-18：20:12（Asia/Shanghai）定时检查已实际触发，选帧 2700/2700 全字段一致；20:14 首次新评测在审查会话内用 nohup 启动后异常退出，出现 TCPStore 连接重置及 Broken pipe，运行器 PID 已消失，状态误留 evaluating。该次评测判为失败，未进入 E1。修复：由持久检查器接收启动请求并在审查会话外启动、托管任务，记录真实退出码；进程退出异常立即触发修复审查，不等待下个半小时。健康任务仍半小时检查一次。保留失败日志，新尝试使用 `evaluation_retry_001` 独立目录。断言会话生命周期是原因的依据为退出时序与进程关系，重启后需通过独立存活和实际生成验证。
 
 B0 启动命令（输出目录必须不存在）：
 

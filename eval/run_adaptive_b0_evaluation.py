@@ -60,6 +60,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--b0-dir", default="results/adaptive_granularity_v1/B0")
     parser.add_argument("--gpus", default="0,1,2,3")
+    parser.add_argument("--output-name", default="evaluation_check",
+                        help="Fresh attempt directory directly under B0")
     args = parser.parse_args()
     b0 = (ROOT / args.b0_dir).resolve()
     if ROOT not in b0.parents:
@@ -70,7 +72,9 @@ def main():
     selected = b0 / "val_qa_selected.json"
     if sha(selected) != comparison["actual_sha256"]:
         raise ValueError("Selected annotation changed after comparison")
-    output = b0 / "evaluation_check"
+    if Path(args.output_name).name != args.output_name or args.output_name in {".", ".."}:
+        raise ValueError("Output name must be a single directory name")
+    output = b0 / args.output_name
     output.mkdir(exist_ok=False)
     state = {"stage": "B0", "status": "preflight", "runner_pid": os.getpid(),
              "started_at_utc": now(), "scope": "Fresh evaluation of regenerated annotation"}
