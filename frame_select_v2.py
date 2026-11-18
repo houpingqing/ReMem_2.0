@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import logging
 import os
+import random
 from collections import OrderedDict
 from pathlib import Path
 
@@ -19,7 +21,6 @@ from PIL import Image
 
 from dataset import load_video_1fps
 from encoder import CLIPDoubleTower
-from frame_select import MemoryQueryExpander
 from multimodal_memory import build_event_graph, retrieve_frames
 from subtitle_utils import parse_srt
 
@@ -68,10 +69,30 @@ def _group_rows(rows: list[dict]) -> list[list[dict]]:
     return list(groups.values())
 
 
-def _worker(rank, world_size, shard_paths, output_path, video_root, subtitle_root, clip_name, budget, penalty, min_event_samples, boundary_stride, long_video_threshold, long_video_stride):
+def _question_seed(base_seed: int, question_id: str) -> int:
+    digest = hashlib.sha256(str(question_id).encode("utf-8")).digest()
+    return (int(base_seed) + int.from_bytes(digest[:4], "big")) % (2**31 - 1)
+
+
+def _deterministic_query_feature(question_feature, keyword_features):
+    """Blend normalized CLIP question and entity vectors without random weights."""
+    q = question_feature.detach().float().reshape(-1)
+    q = q / q.norm().clamp_min(1e-12)
+    if not keyword_features:
+        return q
+    entities = torch.cat(keyword_features, dim=0).detach().float()
+    entities = entities / entities.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    similarities = entities @ q
+    weights = torch.softmax((similarities - similarities.max()) * 10.0, dim=0)
+    return 0.5 * q + 0.5 * (weights @ entities)
+
+
+def _worker(rank, world_size, shard_paths, output_path, video_root, subtitle_root, clip_name, budget, penalty, min_event_samples, boundary_stride, long_video_threshold, long_video_stride, base_seed):
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
     torch.set_grad_enabled(False)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
     logging.basicConfig(level=logging.INFO, format=f"[GPU {rank}] %(asctime)s %(levelname)s: %(message)s")
 
     clip_model = CLIPDoubleTower(model_name=clip_name)
@@ -132,12 +153,11 @@ def _worker(rank, world_size, shard_paths, output_path, video_root, subtitle_roo
         for keyword in row.get("entity_keywords", []):
             keyword_feature, _ = clip_model.get_pooled_features(keyword, None)
             keyword_features.append(keyword_feature)
-        if keyword_features:
-            entity_feature = torch.cat(keyword_features, dim=0)
-            expander = MemoryQueryExpander(d_model=question_feature.shape[-1]).to(device)
-            query_feature = expander(question_feature.to(device), entity_feature.to(device))
-        else:
-            query_feature = question_feature
+        question_seed = _question_seed(base_seed, qid)
+        random.seed(question_seed)
+        np.random.seed(question_seed)
+        torch.manual_seed(question_seed)
+        query_feature = _deterministic_query_feature(question_feature, keyword_features)
 
         retrieval = retrieve_frames(
             cached["graph"],
@@ -155,6 +175,8 @@ def _worker(rank, world_size, shard_paths, output_path, video_root, subtitle_roo
             "subtitle_matched": cached["subtitle_count"] > 0,
             "frame_budget": budget,
             "frame_sample_stride_sec": cached["sample_stride_seconds"],
+            "selection_seed": question_seed,
+            "query_feature_mode": "deterministic_clip_entity_fusion",
         }
         output_rows.append(result)
         if qid:
@@ -180,12 +202,14 @@ def main() -> None:
     parser.add_argument("--output-path", default="VideoMME/val_qa_selected_multimodal_gpt4o_2024_11_20.json")
     parser.add_argument("--clip-model", default="openai/clip-vit-large-patch14-336")
     parser.add_argument("--num-frames", type=int, default=32)
+    parser.add_argument("--seed", type=int, default=1234, help="Base seed; derive stable per-question selection seeds")
     parser.add_argument("--pelt-penalty", type=float, default=5.0)
     parser.add_argument("--min-event-samples", type=int, default=5)
     parser.add_argument("--boundary-stride", type=int, default=5, help="Pool adjacent 1-FPS shifts into this many-second PELT bins")
     parser.add_argument("--long-video-threshold", type=float, default=1200.0, help="Use sparse candidates for videos at or above this duration in seconds")
     parser.add_argument("--long-video-stride", type=int, default=5, help="Candidate interval in seconds for long videos")
     args = parser.parse_args()
+    logging.info("Deterministic CLIP query fusion; base seed=%d", args.seed)
     if args.num_frames < 1:
         parser.error("--num-frames must be positive")
     if not torch.cuda.is_available():
@@ -222,6 +246,7 @@ def main() -> None:
             args.boundary_stride,
             args.long_video_threshold,
             args.long_video_stride,
+            args.seed,
         ),
         nprocs=world_size,
     )
