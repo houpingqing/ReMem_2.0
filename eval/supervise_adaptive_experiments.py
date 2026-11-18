@@ -247,8 +247,14 @@ def main():
             errors = int(state.get("consecutive_execution_errors", 0)) + 1
             state.update(review_count=index, consecutive_execution_errors=errors,
                          last_error=str(error), last_review_log=str(review_log))
+            failure_text = review_log.read_text(errors="replace")[-6000:] if review_log.exists() else ""
+            capacity_limited = "usage limit" in failure_text.lower() or "额度" in failure_text
+            state["last_error_type"] = "execution_capacity" if capacity_limited else "execution_error"
             log(f"Review {index} execution error: {error}")
-            if errors >= 3:
+            if capacity_limited:
+                state["summary"] = "Background reviewer hit its usage limit; stage work is not automatically progressing. Retry at the next 30-minute check."
+                log("Reviewer usage limit: retain experiment state and retry at the normal interval")
+            if errors >= 3 and not capacity_limited:
                 state.update(supervisor_status="blocked", next_check_at_utc=None)
                 save(state)
                 return

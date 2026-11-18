@@ -200,7 +200,7 @@ fallback_reason, elapsed_seconds
 | 冻结实验源码 `1e8318c` | 已完成 |
 | 复用原选帧 JSON 重跑回答评测 | 已完成，67.3704% |
 | 保存本总方案 | 已完成 |
-| B0：重新选帧并核对 | 已于 2026-11-18 19:02（Asia/Shanghai）启动；运行与核对结果见 `results/adaptive_granularity_v1/B0/status.json` |
+| B0：重新选帧并核对、重跑回答测评 | 已于 2026-11-18 21:37（Asia/Shanghai）完整通过；2700 题选帧与预测一致，平均 67.3704%；证据 `results/adaptive_granularity_v1/B0/acceptance.json` |
 | E1–E6 | 待开始 |
 
 后续开始实验时先读本文件及冻结说明，更新阶段状态和结果链接。每次偏离参数、顺序或主要变量，须记录原因、影响和新的对照设计；用户后续明确调整优先级时同步更新方案。
@@ -212,6 +212,7 @@ fallback_reason, elapsed_seconds
 - 2026-11-18：用户追加半小时检查与自动推进授权，替代上一条中的不监听安排。新增 `eval/supervise_adaptive_experiments.py` 和执行约定 `eval/adaptive_supervision_prompt.md`；启动时做一次检查，随后每 1800 秒检查一次。正常运行则等待下一次；通过则实施、验证并启动下一阶段；失败或负提升则留在当前阶段分析与修正。检查日志 `results/adaptive_granularity_v1/supervision.log`，状态及下次检查时间见 `supervision_state.json`。阻塞或全流程完成时停止调度并写明原因。
 - 2026-11-18：用户确认 B0 需同时重选帧并重新评测。新增 `eval/run_adaptive_b0_evaluation.py`，使用 B0 新生成 JSON 重跑 Qwen 回答；`comparison.json` 仅为选帧门槛，整体通过以新评测生成的 `acceptance.json` 为准。此前只核对选帧的自动推进条件已修正。
 - 2026-11-18：20:12（Asia/Shanghai）定时检查已实际触发，选帧 2700/2700 全字段一致；20:14 首次新评测在审查会话内用 nohup 启动后异常退出，出现 TCPStore 连接重置及 Broken pipe，运行器 PID 已消失，状态误留 evaluating。该次评测判为失败，未进入 E1。修复：由持久检查器接收启动请求并在审查会话外启动、托管任务，记录真实退出码；进程退出异常立即触发修复审查，不等待下个半小时。健康任务仍半小时检查一次。保留失败日志，新尝试使用 `evaluation_retry_001` 独立目录。断言会话生命周期是原因的依据为退出时序与进程关系，重启后需通过独立存活和实际生成验证。
+- 2026-11-18：21:37 B0 重试完成，2700 题预测或分数变化数为 0，四项准确率复现。之后后台执行器在第 6–8 次审查报使用额度上限，原调度器三次失败退出，E1 尚未实施。已改为额度限制时保留状态、按半小时间隔重试，不能据此声称实验推进；真实阶段通过证据独立保留。
 
 B0 启动命令（输出目录必须不存在）：
 
