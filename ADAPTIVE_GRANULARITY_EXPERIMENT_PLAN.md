@@ -152,7 +152,7 @@ E1 时先沿用基线事件图和评分，通过时间窗口使用局部特征�
 
 | 阶段 | 主要变化 | 对照与验收目标 |
 |---|---|---|
-| B0 | 冻结提交重新生成选帧 | 对照原 JSON，逐题核对帧、字幕与事件信息；解释所有差异后才推进 |
+| B0 | 冻结提交重新生成选帧，并用新标注重跑回答评测 | 逐题核对帧、字幕与事件信息；再核对新评测的 2700 题预测及四项分数；两项通过才推进 |
 | E1 | 仅粒度候选密度 | 对照 B0；保留基线评分、图与预算规则，检查候选及实际选帧变化 |
 | E2 | 仅粒度覆盖 / 细节预算 | 对照 B0；使用相同候选池，隔离预算收益 |
 | E3 | 密度与预算组合 | 同时对照 B0、E1、E2，验证互补性 |
@@ -210,6 +210,7 @@ fallback_reason, elapsed_seconds
 - 2026-11-18：保存用户确认的总方案 v1.0。仅记录方法与实验约定，未启动新选帧或评测。
 - 2026-11-18：用户授权开始实验。创建 `experiment/adaptive-granularity-v1` 分支，新增 B0 独立运行器 `eval/run_adaptive_b0.py`。B0 使用前四张空闲卡重新生成全部 2700 题，结束后自动按问题 ID 严格核对所有字段；失败停在 B0，通过后才允许推进 E1。输出目录 `results/adaptive_granularity_v1/B0/`，不复用旧分片，不持续监听。
 - 2026-11-18：用户追加半小时检查与自动推进授权，替代上一条中的不监听安排。新增 `eval/supervise_adaptive_experiments.py` 和执行约定 `eval/adaptive_supervision_prompt.md`；启动时做一次检查，随后每 1800 秒检查一次。正常运行则等待下一次；通过则实施、验证并启动下一阶段；失败或负提升则留在当前阶段分析与修正。检查日志 `results/adaptive_granularity_v1/supervision.log`，状态及下次检查时间见 `supervision_state.json`。阻塞或全流程完成时停止调度并写明原因。
+- 2026-11-18：用户确认 B0 需同时重选帧并重新评测。新增 `eval/run_adaptive_b0_evaluation.py`，使用 B0 新生成 JSON 重跑 Qwen 回答；`comparison.json` 仅为选帧门槛，整体通过以新评测生成的 `acceptance.json` 为准。此前只核对选帧的自动推进条件已修正。
 
 B0 启动命令（输出目录必须不存在）：
 
@@ -217,7 +218,7 @@ B0 启动命令（输出目录必须不存在）：
 /mnt/d/miniconda3/envs/remem/bin/python eval/run_adaptive_b0.py --gpus 0,1,2,3
 ```
 
-阶段日志：`results/adaptive_granularity_v1/B0/frame_selection.log`；完成后查阅 `comparison.json` 与 `status.json`。B0 只验证重新选帧，不重复调用问题解析 API，也不自动跳过差异启动 E1。
+选帧日志：`results/adaptive_granularity_v1/B0/frame_selection.log`；完成后查阅 `comparison.json` 与 `status.json`。选帧通过后运行 `eval/run_adaptive_b0_evaluation.py`，回答评测日志为 `results/adaptive_granularity_v1/B0/evaluation_check/evaluation.log`。整体 B0 是否通过以 `acceptance.json` 为准。复用既有解析，不重复调用问题解析 API；任一核对失败均停在 B0。
 
 ## 12. 参考依据
 

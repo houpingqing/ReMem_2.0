@@ -11,7 +11,9 @@
 - 依赖环境：`/mnt/d/miniconda3/envs/remem/bin/python`、同环境 accelerate。
 - 外部适配器：`/mnt/d/hpq/lmms-eval`。回答模型 `/mnt/d/hpq/models/Qwen3-VL-8B-Instruct`。
 - B0 当前由 `eval/run_adaptive_b0.py` 运行，输出 `results/adaptive_granularity_v1/B0/`。
-- B0 必须重选全部 2700 题并通过 `comparison.json` 的逐题全字段核对；之前的回答复跑只复用了旧标注。
+- B0 必须重选全部 2700 题并通过 `comparison.json` 的逐题全字段核对，再使用新 JSON 重跑回答评测。顶层 `status.json=passed` 只说明旧运行器的选帧核对通过，不代表整个 B0 通过。
+- 必须存在 `B0/acceptance.json` 且 `passed=true`，才可进入 E1。该文件须来自真实重新评测的逐题答案比较，禁止拿旧结果复制或手写通过标记。
+- 选帧核对通过后，在四张卡空闲时以独立进程启动 `/mnt/d/miniconda3/envs/remem/bin/python eval/run_adaptive_b0_evaluation.py --gpus 0,1,2,3`。新评测用 B0 新生成的标注，产物在 `B0/evaluation_check/`。评测运行时维持阶段 B0 并查看其 `status.json` 和 `evaluation.log`；评测通过且 2700 题预测及四项分数复现后再进入 E1。如已有 evaluation_check 必须先检查，不能重复启动或覆盖；失败尝试保留并在新目录修正重试。
 - 后续实验只调用已有 GPT-4o 解析结果，不重复解析、不调用问题解析 API，不新建或改动密钥。
 - 实验输出根目录：`results/adaptive_granularity_v1/`；已冻结产物不能覆盖。
 
