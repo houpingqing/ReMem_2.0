@@ -201,7 +201,8 @@ fallback_reason, elapsed_seconds
 | 复用原选帧 JSON 重跑回答评测 | 已完成，67.3704% |
 | 保存本总方案 | 已完成 |
 | B0：重新选帧并核对、重跑回答测评 | 已于 2026-11-18 21:37（Asia/Shanghai）完整通过；2700 题选帧与预测一致，平均 67.3704%；证据 `results/adaptive_granularity_v1/B0/acceptance.json` |
-| E1–E6 | 待开始 |
+| E1：仅粒度候选密度 | attempt_001 选择任务因 spawn 子进程无法导入项目根目录 `encoder` 失败；已完成针对性导入验证并准备 `attempt_002` 重跑，含自适应密度和固定 0.55fps 对照 |
+| E2–E6 | 待开始 |
 
 后续开始实验时先读本文件及冻结说明，更新阶段状态和结果链接。每次偏离参数、顺序或主要变量，须记录原因、影响和新的对照设计；用户后续明确调整优先级时同步更新方案。
 
@@ -213,6 +214,8 @@ fallback_reason, elapsed_seconds
 - 2026-11-18：用户确认 B0 需同时重选帧并重新评测。新增 `eval/run_adaptive_b0_evaluation.py`，使用 B0 新生成 JSON 重跑 Qwen 回答；`comparison.json` 仅为选帧门槛，整体通过以新评测生成的 `acceptance.json` 为准。此前只核对选帧的自动推进条件已修正。
 - 2026-11-18：20:12（Asia/Shanghai）定时检查已实际触发，选帧 2700/2700 全字段一致；20:14 首次新评测在审查会话内用 nohup 启动后异常退出，出现 TCPStore 连接重置及 Broken pipe，运行器 PID 已消失，状态误留 evaluating。该次评测判为失败，未进入 E1。修复：由持久检查器接收启动请求并在审查会话外启动、托管任务，记录真实退出码；进程退出异常立即触发修复审查，不等待下个半小时。健康任务仍半小时检查一次。保留失败日志，新尝试使用 `evaluation_retry_001` 独立目录。断言会话生命周期是原因的依据为退出时序与进程关系，重启后需通过独立存活和实际生成验证。
 - 2026-11-18：21:37 B0 重试完成，2700 题预测或分数变化数为 0，四项准确率复现。之后后台执行器在第 6–8 次审查报使用额度上限，原调度器三次失败退出，E1 尚未实施。已改为额度限制时保留状态、按半小时间隔重试，不能据此声称实验推进；真实阶段通过证据独立保留。
+- 2026-11-18：B0 通过后准备 E1。新增独立入口 `eval/run_adaptive_e1.py` 与评测入口 `eval/run_adaptive_e1_evaluation.py`；固定 rho(g)=0.1+0.9g、固定 0.55fps 对照、4 个粗事件窗口和 30 秒浏览流，短视频复用 B0；按视频固定开发/保留划分，选择阶段不读取 answer 或 task_type。提交持久队列请求 `results/adaptive_granularity_v1/jobs/e1_attempt_001_selection.request.json`，等待选择产物后再评测。
+- 2026-11-18：E1 attempt_001 于 16:03 UTC 真实启动但在 5 秒内失败；receipt/status/selection.log 保留，根因为 `eval/run_adaptive_e1.py` 的 spawn worker 未继承项目根目录到模块路径，导致 `ModuleNotFoundError: encoder`。在独立入口加入 spawn 安全的根目录路径设置；用真实 `torch.multiprocessing.spawn` 子进程验证可导入 `/mnt/d/hpq/ReMem_2.0/encoder.py`，不降低实验标准；改用全新 `attempt_002` 目录重跑。
 
 B0 启动命令（输出目录必须不存在）：
 
