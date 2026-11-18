@@ -1,5 +1,7 @@
 # Reasoning with Memory: A Temporal Granularity-Adaptive Framework for Training-Free Long Video Understanding
 
+> 本地中长视频改进实验的执行依据：[粒度自适应采样总方案与逐步验证计划](ADAPTIVE_GRANULARITY_EXPERIMENT_PLAN.md)。后续实验从冻结基线 `1e8318c` 开始，按 B0、E1–E6 逐项验证，并在方案中记录进度。
+
 <p align="center">
   <a href="https://arxiv.org/abs/2607.24794"><img src="https://img.shields.io/badge/arXiv%20paper-2607.24794-b31b1b.svg" alt="arXiv paper"></a>
   <a href="https://arxiv.org/pdf/2607.24794"><img src="https://img.shields.io/badge/Paper-PDF-b31b1b.svg" alt="Paper PDF"></a>
