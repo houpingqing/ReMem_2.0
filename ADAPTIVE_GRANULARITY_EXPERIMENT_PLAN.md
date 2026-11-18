@@ -200,7 +200,7 @@ fallback_reason, elapsed_seconds
 | 冻结实验源码 `1e8318c` | 已完成 |
 | 复用原选帧 JSON 重跑回答评测 | 已完成，67.3704% |
 | 保存本总方案 | 已完成 |
-| B0：重新选帧并核对 | 已准备启动；运行状态见 `results/adaptive_granularity_v1/B0/status.json` |
+| B0：重新选帧并核对 | 已于 2026-11-18 19:02（Asia/Shanghai）启动；运行与核对结果见 `results/adaptive_granularity_v1/B0/status.json` |
 | E1–E6 | 待开始 |
 
 后续开始实验时先读本文件及冻结说明，更新阶段状态和结果链接。每次偏离参数、顺序或主要变量，须记录原因、影响和新的对照设计；用户后续明确调整优先级时同步更新方案。
