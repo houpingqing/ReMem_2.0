@@ -134,7 +134,7 @@ def candidate_stats(rows: dict[str, dict], reference_rows: dict[str, dict]) -> d
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--attempt-dir", required=True)
-    parser.add_argument("--variant", choices=("adaptive", "fixed"), required=True)
+    parser.add_argument("--variant", choices=("adaptive", "low", "mid", "high", "fixed"), required=True)
     parser.add_argument("--output-name", required=True)
     parser.add_argument("--gpus", default="0,1,2,3")
     args = parser.parse_args()
