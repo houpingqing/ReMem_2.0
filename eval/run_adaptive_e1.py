@@ -235,8 +235,56 @@ def _dense_event_features(video_path: Path, node: dict, clip_model, cache: dict,
     return cache[event_id]
 
 
+def _dense_window_features(video_path: Path, start: float, end: float, density: float,
+                           clip_model, cache: dict):
+    """Encode only a bounded local window at the requested candidate density."""
+    key = (round(float(start), 3), round(float(end), 3), round(float(density), 6))
+    if key in cache:
+        return cache[key]
+    step = 1.0 / max(float(density), 1e-9)
+    times = np.arange(float(start), float(end) + 1e-9, step, dtype=np.float64).tolist()
+    if not times:
+        times = [float(start)]
+    frames, frame_ids, actual_times, _ = _load_video_at_times(video_path, times)
+    from frame_select_v2 import _encode_frames
+
+    features = _encode_frames(frames, clip_model)
+    value = (
+        np.asarray(frame_ids, dtype=np.int64),
+        np.asarray(actual_times, dtype=np.float64),
+        features,
+    )
+    cache[key] = value
+    del frames
+    return value
+
+
+def _baseline_anchor_windows(row: dict, graph: dict, duration: float,
+                             radius_sec: float = 15.0, max_windows: int = 4):
+    """Create bounded windows around temporally spread B0-selected frames."""
+    graph_times = {
+        int(source_id): float(time_sec)
+        for source_id, time_sec in zip(graph["frame_ids"], graph["frame_times_sec"])
+    }
+    anchors = sorted({graph_times[int(source_id)] for source_id in row.get("frame_idx", [])
+                      if int(source_id) in graph_times})
+    if not anchors:
+        return []
+    if len(anchors) > max_windows:
+        indices = np.linspace(0, len(anchors) - 1, max_windows, dtype=int)
+        anchors = [anchors[int(index)] for index in indices]
+    windows = []
+    for anchor in anchors:
+        start = max(0.0, float(anchor) - radius_sec)
+        end = min(float(duration), float(anchor) + radius_sec)
+        if end > start:
+            windows.append((start, end))
+    return windows
+
+
 def _candidate_pool(video_path: Path, graph: dict, query: np.ndarray, event_scores: np.ndarray,
-                    clip_model, density: float, dense_cache: dict, base_stride: int):
+                    clip_model, density: float, dense_cache: dict, base_stride: int,
+                    local_windows: list[tuple[float, float]] | None = None):
     """Build density-only candidates while retaining a sparse browsing stream."""
     top_events = _top_event_ids(graph, event_scores)
     candidate = {}
@@ -251,7 +299,24 @@ def _candidate_pool(video_path: Path, graph: dict, query: np.ndarray, event_scor
         key = int(frame_ids[position])
         candidate[key] = (frame_features[position], float(frame_times[position]), event_id, "browse")
 
-    for event_id in top_events:
+    if local_windows is not None:
+        # E1b: keep the sparse global stream, but expand only bounded windows
+        # around B0-selected anchors.  This avoids treating a one-node graph
+        # spanning an entire long video as a single local retrieval region.
+        for start, end in local_windows:
+            ids_all, times_all, features_all = _dense_window_features(
+                video_path, start, end, density, clip_model, dense_cache
+            )
+            for source_id, time_sec, feature in zip(
+                ids_all.tolist(), times_all.tolist(), features_all
+            ):
+                event_id = _event_for_time(graph, float(time_sec))
+                candidate[int(source_id)] = (
+                    np.asarray(feature, dtype=np.float32), float(time_sec), event_id, "local"
+                )
+            local_counts[f"{start:.3f}-{end:.3f}"] = int(len(ids_all))
+        local_duration = sum(max(0.0, end - start) for start, end in local_windows)
+    for event_id in [] if local_windows is not None else top_events:
         node = graph["nodes"][event_id]
         start, end = float(node["start_sec"]), float(node["end_sec"])
         local_duration += max(0.0, end - start)
@@ -294,6 +359,7 @@ def _candidate_pool(video_path: Path, graph: dict, query: np.ndarray, event_scor
         "top_events": top_events,
         "local_counts": local_counts,
         "local_duration": local_duration,
+        "local_windows": list(local_windows or []),
     }
 
 
@@ -321,10 +387,11 @@ def _select_from_pool(pool: dict, frame_budget: int = 32) -> list[int]:
 
 
 def _select_row(row: dict, graph: dict, query: np.ndarray, retrieval: dict, clip_model,
-                video_path: Path, density: float, mode: str, dense_cache: dict, base_stride: int) -> dict:
+                video_path: Path, density: float, mode: str, dense_cache: dict, base_stride: int,
+                local_windows: list[tuple[float, float]] | None = None) -> dict:
     result = dict(row)
     pool = _candidate_pool(video_path, graph, query, np.asarray(retrieval["event_scores"]), clip_model,
-                           density, dense_cache, base_stride)
+                           density, dense_cache, base_stride, local_windows=local_windows)
     selected_ids = _select_from_pool(pool)
     baseline_ids = [int(value) for value in row.get("frame_idx", [])]
     selected_times = []
@@ -352,6 +419,12 @@ def _select_row(row: dict, graph: dict, query: np.ndarray, retrieval: dict, clip
         "candidate_fps": float(local_count / local_duration),
         "coarse_windows": [
             {
+                "start_sec": float(start),
+                "end_sec": float(end),
+            }
+            for start, end in pool["local_windows"]
+        ] or [
+            {
                 "event_id": int(event_id),
                 "start_sec": float(graph["nodes"][event_id]["start_sec"]),
                 "end_sec": float(graph["nodes"][event_id]["end_sec"]),
@@ -377,7 +450,8 @@ def _select_row(row: dict, graph: dict, query: np.ndarray, retrieval: dict, clip
 
 
 def _worker(rank: int, shard_paths: list[str], output_dir: str, video_root: str, subtitle_root: str,
-            fixed_density: float, status_path: str) -> None:
+            fixed_density: float, status_path: str, long_only: bool,
+            anchor_radius_sec: float) -> None:
     import gc
     import random
     import torch
@@ -408,15 +482,12 @@ def _worker(rank: int, shard_paths: list[str], output_dir: str, video_root: str,
     dense_cache = {}
     for row in rows:
         video_id = str(row.get("videoID") or Path(row["video_name"]).stem)
-        if row.get("video_duration_type") == "short":
-            adaptive = dict(row)
-            fixed = dict(row)
-            adaptive["e1_diagnostics"] = {"density_mode": "short_reuse_b0", "candidate_count": 0,
-                                           "encoded_frame_count": 0, "fallback_reason": []}
-            fixed["e1_diagnostics"] = {"density_mode": "short_reuse_b0", "candidate_count": 0,
-                                        "encoded_frame_count": 0, "fallback_reason": []}
-            adaptive_rows.append(adaptive)
-            fixed_rows.append(fixed)
+        if long_only and row.get("video_duration_type") != "long":
+            # E1b is deliberately long-video-only.  Do not even add
+            # diagnostics here: the short/medium JSON must be byte-equivalent
+            # in content to B0 so their scores are a true control.
+            adaptive_rows.append(dict(row))
+            fixed_rows.append(dict(row))
             continue
         if video_id not in video_cache:
             # Rows are grouped by video.  Keep only the active graph and its
@@ -449,11 +520,17 @@ def _worker(rank: int, shard_paths: list[str], output_dir: str, video_root: str,
         torch.manual_seed(seed)
         query = _deterministic_query_feature(q_feature, keyword_features).detach().float().cpu().numpy()
         retrieval = retrieve_frames(graph, query, frame_budget=32)
+        local_windows = (
+            _baseline_anchor_windows(row, graph, float(row["duration"]), anchor_radius_sec, 4)
+            if long_only else None
+        )
         adaptive_density = density_for_granularity(float(row.get("granularity", 0.5)))
         adaptive = _select_row(row, graph, query, retrieval, clip_model, video_path,
-                               adaptive_density, "adaptive", dense_cache, base_stride)
+                               adaptive_density, "adaptive", dense_cache, base_stride,
+                               local_windows=local_windows)
         fixed = _select_row(row, graph, query, retrieval, clip_model, video_path,
-                            fixed_density, "fixed_control", dense_cache, base_stride)
+                            fixed_density, "fixed_control", dense_cache, base_stride,
+                            local_windows=local_windows)
         adaptive_rows.append(adaptive)
         fixed_rows.append(fixed)
     adaptive_rows.sort(key=lambda item: str(item["question_id"]))
@@ -492,6 +569,9 @@ def main() -> int:
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--gpus", default="0,1,2,3")
     parser.add_argument("--fixed-density", type=float, default=0.55)
+    parser.add_argument("--long-only", action="store_true",
+                        help="Reuse B0 exactly for short/medium and alter only long videos")
+    parser.add_argument("--anchor-radius-sec", type=float, default=15.0)
     args = parser.parse_args()
     output_dir = (ROOT / args.output_dir).resolve()
     if ROOT not in output_dir.parents:
@@ -510,7 +590,7 @@ def main() -> int:
     output_dir.mkdir(parents=True)
     status_path = output_dir / "status.json"
     state = {
-        "stage": "E1", "status": "preflight", "runner_pid": os.getpid(),
+        "stage": "E1b" if args.long_only else "E1", "status": "preflight", "runner_pid": os.getpid(),
         "started_at_utc": now(), "selection_log": str(output_dir / "selection.log"),
     }
     write_json(status_path, state)
@@ -546,12 +626,16 @@ def main() -> int:
             shard_paths.append(str(path))
 
         config = {
-            "stage": "E1", "variable": "candidate_density_only",
+            "stage": "E1b" if args.long_only else "E1", "variable": "long_only_candidate_density" if args.long_only else "candidate_density_only",
             "rho_formula": "rho(g)=0.1+(1.0-0.1)*clip(g,0,1)",
             "rho_min_fps": RHO_MIN, "rho_max_fps": RHO_MAX,
             "fixed_control_density_fps": float(args.fixed_density),
             "region_count": REGION_COUNT, "browse_stride_sec": BROWSE_STRIDE_SEC,
-            "frame_budget": 32, "short_video_policy": "reuse B0 exactly except diagnostics",
+            "frame_budget": 32, "short_video_policy": "reuse B0 exactly",
+            "medium_video_policy": "reuse B0 exactly" if args.long_only else "density experiment",
+            "long_only": bool(args.long_only),
+            "anchor_radius_sec": float(args.anchor_radius_sec),
+            "max_local_windows": 4,
             "graph_policy": "reuse B0 event graph, scoring, query fusion and subtitle retrieval",
             "budget_policy": "unchanged; coverage/detail are not active in E1",
             "long_video_threshold_sec": LONG_VIDEO_THRESHOLD,
@@ -602,7 +686,8 @@ def main() -> int:
             mp.spawn(
                 _worker,
                 args=(shard_paths, str(output_dir), str(VIDEO_ROOT), str(SUBTITLE_ROOT),
-                      float(args.fixed_density), str(status_path)),
+                      float(args.fixed_density), str(status_path), bool(args.long_only),
+                      float(args.anchor_radius_sec)),
                 nprocs=WORLD_SIZE,
             )
         adaptive_rows = _merge_parts(output_dir, "adaptive")
