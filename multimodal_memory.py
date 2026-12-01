@@ -224,6 +224,7 @@ def retrieve_frames(
     restart: float = 0.6,
     max_subtitle_chunks: int = 12,
     max_subtitle_chars: int = 2400,
+    evidence_only: bool = False,
 ) -> dict:
     """Retrieve query-relevant events, frames and subtitle attributes."""
     if frame_budget < 1:
@@ -258,33 +259,7 @@ def retrieve_frames(
         0.50 * visual_event + 0.30 * summary_event + 0.05 * lexical_event + 0.15 * graph_score,
     )
 
-    frame_query = np.clip((frame_features @ q + 1.0) / 2.0, 0.0, 1.0)
-    frame_event_score = np.zeros(len(frame_features), dtype=np.float64)
-    for i, node in enumerate(nodes):
-        frame_event_score[node["frame_positions"]] = combined_event[i]
-    frame_score = 0.65 * frame_query + 0.35 * frame_event_score
-
     ranked_events = sorted(range(len(nodes)), key=lambda i: (-combined_event[i], nodes[i]["start_sec"]))
-    selected_positions = []
-    selected_set = set()
-    # Reserve one frame for each of the highest scoring events before filling
-    # the remaining budget globally, reducing single-event overconcentration.
-    for event_id in ranked_events[:frame_budget]:
-        positions = nodes[event_id]["frame_positions"]
-        if positions:
-            best = max(positions, key=lambda pos: (frame_score[pos], -pos))
-            if best not in selected_set:
-                selected_positions.append(best)
-                selected_set.add(best)
-    for position in np.argsort(frame_score)[::-1]:
-        position = int(position)
-        if position not in selected_set:
-            selected_positions.append(position)
-            selected_set.add(position)
-        if len(selected_positions) >= min(frame_budget, len(frame_features)):
-            break
-    selected_positions = sorted(selected_positions[:frame_budget])
-
     top_events = ranked_events[: min(8, len(ranked_events))]
     retrieved_event_summaries = [
         {
@@ -325,6 +300,40 @@ def retrieve_frames(
         retrieved_subtitles.append(cue)
         chars += cost
 
+    evidence = {
+        "retrieved_event_summaries": retrieved_event_summaries,
+        "retrieved_subtitles": retrieved_subtitles,
+        "event_scores": [float(x) for x in combined_event],
+    }
+    if evidence_only:
+        return evidence
+
+    frame_query = np.clip((frame_features @ q + 1.0) / 2.0, 0.0, 1.0)
+    frame_event_score = np.zeros(len(frame_features), dtype=np.float64)
+    for i, node in enumerate(nodes):
+        frame_event_score[node["frame_positions"]] = combined_event[i]
+    frame_score = 0.65 * frame_query + 0.35 * frame_event_score
+
+    selected_positions = []
+    selected_set = set()
+    # Reserve one frame for each of the highest scoring events before filling
+    # the remaining budget globally, reducing single-event overconcentration.
+    for event_id in ranked_events[:frame_budget]:
+        positions = nodes[event_id]["frame_positions"]
+        if positions:
+            best = max(positions, key=lambda pos: (frame_score[pos], -pos))
+            if best not in selected_set:
+                selected_positions.append(best)
+                selected_set.add(best)
+    for position in np.argsort(frame_score)[::-1]:
+        position = int(position)
+        if position not in selected_set:
+            selected_positions.append(position)
+            selected_set.add(position)
+        if len(selected_positions) >= min(frame_budget, len(frame_features)):
+            break
+    selected_positions = sorted(selected_positions[:frame_budget])
+
     selected_events = []
     selected_event_ids = sorted({
         next(i for i, node in enumerate(nodes) if pos in node["frame_positions"])
@@ -349,7 +358,5 @@ def retrieve_frames(
         "frame_idx": [int(graph["frame_ids"][pos]) for pos in selected_positions],
         "frame_scores": [float(frame_score[pos]) for pos in selected_positions],
         "selected_events": selected_events,
-        "retrieved_event_summaries": retrieved_event_summaries,
-        "retrieved_subtitles": retrieved_subtitles,
-        "event_scores": [float(x) for x in combined_event],
+        **evidence,
     }

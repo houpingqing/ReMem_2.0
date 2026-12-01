@@ -46,7 +46,7 @@ def command(*args: str, cwd: Path = ROOT) -> str:
     return subprocess.check_output(args, cwd=cwd, text=True).strip()
 
 
-def read_samples(path: Path) -> dict[str, dict]:
+def read_samples(path: Path, expected_count: int = 2700) -> dict[str, dict]:
     result = {}
     with path.open(encoding="utf-8") as handle:
         for line in handle:
@@ -55,8 +55,8 @@ def read_samples(path: Path) -> dict[str, dict]:
             if qid in result:
                 raise ValueError(f"Duplicate sample question_id: {qid}")
             result[qid] = row
-    if len(result) != 2700:
-        raise ValueError(f"Expected 2700 samples in {path}, got {len(result)}")
+    if len(result) != expected_count:
+        raise ValueError(f"Expected {expected_count} samples in {path}, got {len(result)}")
     return result
 
 

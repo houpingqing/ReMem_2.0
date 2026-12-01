@@ -4,6 +4,7 @@ __pycache__/
 
 # Datasets and generated annotations
 VideoMME/
+/videomme/
 LongVideoBench/
 MLVU/
 LVBench/
