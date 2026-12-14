@@ -132,16 +132,18 @@ def _decode(reader, fps: float, duration: float, starts: np.ndarray, ends: np.nd
     return [by_id[int(fid)] for fid in ids], ids, ids.astype(np.float64) / fps
 
 
-def _readout(model, processor, tokenizer, question, options, images, device):
+def _readout(model, processor, tokenizer, question, options, images, device, *,
+             segment_times=None, selection_instruction="Which segment shows the visual evidence needed to answer the question?"):
     import torch
     from qwen_vl_utils import process_vision_info
 
     labels = list(range(1, len(images) + 1))
     option_text = "\n".join(str(x) for x in (options or []))
     content = []
-    for label, image in zip(labels, images):
+    for index, (label, image) in enumerate(zip(labels, images)):
+        timestamp = f" (at {segment_times[index]:.1f}s)" if segment_times is not None else ""
         content.extend([
-            {"type": "text", "text": f"Segment {label}:\n"},
+            {"type": "text", "text": f"Segment {label}{timestamp}:\n"},
             {"type": "image", "image": image, "max_pixels": THUMBNAIL_MAX_PIXELS,
              "min_pixels": 56 * 56},
         ])
@@ -149,8 +151,7 @@ def _readout(model, processor, tokenizer, question, options, images, device):
         "type": "text",
         "text": (
             "\nQuestion: " + question + "\nOptions:\n" + option_text +
-            "\nWhich segment shows the visual evidence needed to answer the question? "
-            "Choose exactly one segment number in brackets."
+            "\n" + selection_instruction + " Choose exactly one segment number in brackets."
         ),
     })
     messages = [{"role": "user", "content": content}]
@@ -200,7 +201,11 @@ def _readout(model, processor, tokenizer, question, options, images, device):
                 score_suffixes(step.logits, branch, depth + 1, total, pos + 1)
                 cache.crop(pos)
 
-        score_suffixes(output.logits, list(enumerate(continuations)), 0, 0.0, prompt_length)
+        try:
+            score_suffixes(output.logits, list(enumerate(continuations)), 0, 0.0, prompt_length)
+        finally:
+            # Break the recursive closure so the video prompt's GPU cache dies on return.
+            del score_suffixes
 
     ordered = np.asarray([scores[i] for i in range(len(labels))])
     return normalize(np.exp(ordered - ordered.max()))

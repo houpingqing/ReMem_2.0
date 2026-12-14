@@ -91,7 +91,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS event_fts USING fts5(
 def connect(path: str | Path, *, readonly: bool = False) -> sqlite3.Connection:
     path = Path(path)
     if readonly:
-        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=60)
+        conn = sqlite3.connect(
+            f"file:{path.resolve()}?mode=ro", uri=True, timeout=60, check_same_thread=False
+        )
     else:
         conn = sqlite3.connect(path, timeout=60)
     conn.row_factory = sqlite3.Row
@@ -186,6 +188,7 @@ def load_video_graph(conn: sqlite3.Connection, video_id: str) -> dict:
         ).fetchall()
         chunk_features = [unpack_vector(chunk["feature"]) for chunk in chunk_rows]
         subtitle_feature = unpack_vector(row["subtitle_feature"])
+        summary_feature = unpack_vector(row["summary_feature"])
         nodes.append({
             "event_id": event_id,
             "start_sec": float(row["start_sec"]),
@@ -194,7 +197,7 @@ def load_video_graph(conn: sqlite3.Connection, video_id: str) -> dict:
             "frame_ids": [int(frame_ids[int(item["frame_position"])]) for item in frame_rows],
             "visual_feature": unpack_vector(row["visual_feature"]),
             "summary_text": row["summary_text"],
-            "summary_feature": unpack_vector(row["summary_feature"]),
+            "summary_feature": summary_feature if summary_feature.size else None,
             "subtitle_feature": subtitle_feature if subtitle_feature.size else None,
             "subtitle_text": row["subtitle_text"],
             "subtitle_cues": json.loads(row["subtitle_cues_json"]),

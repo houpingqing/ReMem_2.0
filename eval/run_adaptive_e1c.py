@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from datetime import datetime, timezone
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import json
 import os
@@ -30,7 +31,6 @@ try:
 except ImportError:
     import run_adaptive_e1 as base
 
-WORLD_SIZE = 4
 OUTPUT_VARIANTS = {
     "low": 0.10,
     "mid": 0.55,
@@ -42,6 +42,18 @@ LONG_VIDEO_STRIDE = base.LONG_VIDEO_STRIDE
 ANCHOR_COUNT = 4
 ANCHOR_MIN_SEPARATION_SEC = 30.0
 ANCHOR_RADIUS_SEC = 15.0
+VARIANTS = (*OUTPUT_VARIANTS, ADAPTIVE_NAME)
+
+
+def check_gpus(spec: str) -> list[int]:
+    ids = [int(value) for value in spec.split(",")]
+    if not ids or len(ids) != len(set(ids)) or not set(ids) <= {0, 1, 2, 3}:
+        raise ValueError("Specify distinct GPUs from 0,1,2,3")
+    report = base._parse_gpu_report(base._gpu_report())
+    for gpu in ids:
+        if gpu not in report or int(report[gpu][2]) > 512 or int(report[gpu][3]) > 10:
+            raise RuntimeError(f"Physical GPU {gpu} is missing or busy; refusing to launch")
+    return ids
 
 
 def now() -> str:
@@ -99,8 +111,21 @@ def coarse_query_windows(graph: dict, query: np.ndarray, event_scores: np.ndarra
     return windows
 
 
-def _worker(rank: int, shard_path: str, output_dir: str, video_root: str,
-            subtitle_root: str, status_path: str) -> None:
+def _worker(rank: int, shard_paths: list[str], output_dir: str, video_root: str,
+            subtitle_root: str) -> None:
+    with (Path(output_dir) / f"worker{rank}.log").open("a", buffering=1) as log:
+        # Capture native decoder and CUDA messages as well as Python tracebacks.
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
+        try:
+            _select_shard(rank, shard_paths[rank], output_dir, video_root, subtitle_root)
+        except BaseException:
+            traceback.print_exc()
+            raise
+
+
+def _select_shard(rank: int, shard_path: str, output_dir: str, video_root: str,
+                  subtitle_root: str) -> None:
     import gc
     import random
     import torch
@@ -110,6 +135,8 @@ def _worker(rank: int, shard_path: str, output_dir: str, video_root: str,
     from multimodal_memory import build_event_graph, retrieve_frames
     from subtitle_utils import parse_srt
 
+    rows = json.loads(Path(shard_path).read_text(encoding="utf-8"))
+    print(f"[{now()}] worker={rank} pid={os.getpid()} loading CLIP for {len(rows)} questions", flush=True)
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
     torch.set_grad_enabled(False)
@@ -119,16 +146,13 @@ def _worker(rank: int, shard_path: str, output_dir: str, video_root: str,
     clip_model.clip.to(device).eval()
     clip_model.device = device
 
-    rows = json.loads(Path(shard_path).read_text(encoding="utf-8"))
-    outputs = {name: [] for name in [*OUTPUT_VARIANTS, ADAPTIVE_NAME]}
+    outputs = {name: [] for name in VARIANTS}
     video_cache = {}
     dense_cache = {}
-    for row in rows:
+    for index, row in enumerate(rows, 1):
         video_id = str(row.get("videoID") or Path(row["video_name"]).stem)
-        if row.get("video_duration_type") != "long":
-            for name in outputs:
-                outputs[name].append(dict(row))
-            continue
+        qid = str(row["question_id"])
+        print(f"[{now()}] starting {index}/{len(rows)} video={video_id} question={qid}", flush=True)
 
         if video_id not in video_cache:
             video_cache.clear()
@@ -136,7 +160,7 @@ def _worker(rank: int, shard_path: str, output_dir: str, video_root: str,
             video_path = Path(video_root) / row["video_name"]
             duration = float(row["duration"])
             frames, source_ids, times = _load_video_at_stride(video_path, LONG_VIDEO_STRIDE)
-            image_features = _encode_frames(frames, clip_model)
+            image_features = _encode_frames(frames, clip_model, batch_size=32)
             subtitle_path = Path(subtitle_root) / f"{video_id}.srt"
             cues = parse_srt(subtitle_path, duration) if subtitle_path.is_file() else []
             graph = build_event_graph(
@@ -173,6 +197,22 @@ def _worker(rank: int, shard_path: str, output_dir: str, video_root: str,
             adaptive_density, "adaptive", dense_cache, LONG_VIDEO_STRIDE,
             local_windows=windows,
         ))
+        browse_ids = set(np.asarray(graph["frame_ids"])[base._browse_positions(graph["frame_times_sec"])].tolist())
+        for variant_rows in outputs.values():
+            result = variant_rows[-1]
+            diag = result["e1_diagnostics"]
+            times = diag["selected_timestamps"]
+            in_window = [any(start <= t <= end for start, end in windows) for t in times]
+            diag.update(
+                global_anchor_count=len(browse_ids),
+                selected_local_window_count=sum(in_window),
+                selected_outside_windows_count=len(times) - sum(in_window),
+                selected_new_local_count=sum(
+                    inside and frame_id not in browse_ids for inside, frame_id in zip(in_window, result["frame_idx"])
+                ),
+                selected_temporal_span_sec=max(times) - min(times),
+            )
+        print(f"[{now()}] completed {index}/{len(rows)} question={qid} g={row['granularity']}", flush=True)
 
     for name, rows_out in outputs.items():
         rows_out.sort(key=lambda item: str(item["question_id"]))
@@ -182,9 +222,9 @@ def _worker(rank: int, shard_path: str, output_dir: str, video_root: str,
     torch.cuda.empty_cache()
 
 
-def _merge(output_dir: Path, name: str) -> list[dict]:
+def _merge(output_dir: Path, name: str, world_size: int) -> list[dict]:
     rows = []
-    for rank in range(WORLD_SIZE):
+    for rank in range(world_size):
         part = output_dir / f"{name}.part{rank}.json"
         rows.extend(json.loads(part.read_text(encoding="utf-8")))
         part.unlink()
@@ -194,8 +234,8 @@ def _merge(output_dir: Path, name: str) -> list[dict]:
 
 def _validate(rows: list[dict], expected_ids: set[str]) -> None:
     observed = {str(row["question_id"]) for row in rows}
-    if len(rows) != 2700 or observed != expected_ids:
-        raise ValueError(f"Expected exactly 2700 questions, got {len(rows)}")
+    if len(rows) != len(expected_ids) or observed != expected_ids:
+        raise ValueError(f"Expected exactly {len(expected_ids)} scoped questions, got {len(rows)}")
     for row in rows:
         frames = row.get("frame_idx")
         if not isinstance(frames, list) or not frames or len(frames) > 32:
@@ -211,19 +251,25 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--gpus", default="0,1,2,3")
+    parser.add_argument("--scope", choices=("smoke", "dev", "holdout"), required=True)
     args = parser.parse_args()
     output_dir = (ROOT / args.output_dir).resolve()
     if output_dir.exists():
         raise FileExistsError(f"Refusing to overwrite {output_dir}")
-    if args.gpus != "0,1,2,3":
-        raise ValueError("E1c uses GPUs 0,1,2,3")
     os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
     os.environ["PYTHONUNBUFFERED"] = "1"
     import torch.multiprocessing as mp
     output_dir.mkdir(parents=True)
+    with (output_dir / "selection.log").open("w", buffering=1) as log:
+        with redirect_stdout(log), redirect_stderr(log):
+            return run_selection(args, output_dir, mp, subprocess)
+
+
+def run_selection(args, output_dir: Path, mp, subprocess) -> int:
     status_path = output_dir / "status.json"
     state = {"stage": "E1c", "status": "preflight", "runner_pid": os.getpid(),
-             "started_at_utc": now(), "selection_log": str(output_dir / "selection.log")}
+             "started_at_utc": now(), "scope": args.scope,
+             "selection_log": str(output_dir / "selection.log")}
     write_json(status_path, state)
     try:
         baseline = json.loads(base.BASELINE_ANNOTATION.read_text(encoding="utf-8"))
@@ -236,19 +282,35 @@ def main() -> int:
         acceptance = json.loads((ROOT / "results/adaptive_granularity_v1/B0/acceptance.json").read_text())
         if not acceptance.get("passed"):
             raise ValueError("B0 acceptance gate has not passed")
-        gpu_text = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=index,memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
-            text=True,
-        )
-        for line in gpu_text.splitlines():
-            fields = [x.strip() for x in line.split(",")]
-            if int(fields[0]) in range(4) and (int(fields[1]) > 512 or int(fields[2]) > 10):
-                raise RuntimeError(f"GPU {fields[0]} is busy")
-
-        groups = group_rows(baseline)
-        shards = [[] for _ in range(WORLD_SIZE)]
+        split = base.split_videos([str(row["videoID"]) for row in baseline])
+        split_ids = set(split["holdout_video_ids" if args.scope == "holdout" else "dev_video_ids"])
+        parsed_index = {str(row["question_id"]): row for row in parsed}
+        scoped = []
+        for row in baseline:
+            if row.get("video_duration_type") != "long" or str(row["videoID"]) not in split_ids:
+                continue
+            qid = str(row["question_id"])
+            question = parsed_index[qid]
+            for key in ("granularity", "entity_keywords"):
+                if row[key] != question[key]:
+                    raise ValueError(f"Frozen B0 and GPT-4o annotation differ on {qid}: {key}")
+            scoped.append(row)
+        groups = group_rows(scoped)
+        if args.scope == "smoke":
+            # Pick complete developer videos covering low/mid/high granularity.
+            chosen = []
+            for target in (0.1, 0.5, 0.9):
+                pick = min((i for i in range(len(groups)) if i not in chosen), key=lambda i:
+                           min(abs(float(r["granularity"]) - target) for r in groups[i]))
+                chosen.append(pick)
+            groups = [groups[i] for i in chosen]
+        expected_ids = {str(row["question_id"]) for group in groups for row in group}
+        world_size = len(check_gpus(args.gpus))
+        if len(groups) < world_size:
+            raise ValueError("More GPUs than videos in scope")
+        shards = [[] for _ in range(world_size)]
         for index, group in enumerate(groups):
-            shards[index % WORLD_SIZE].extend(group)
+            shards[index % world_size].extend(group)
         shard_paths = []
         for rank, shard in enumerate(shards):
             path = output_dir / f"input.shard{rank}.json"
@@ -263,13 +325,17 @@ def main() -> int:
             "coarse_window_count": ANCHOR_COUNT,
             "coarse_window_radius_sec": ANCHOR_RADIUS_SEC,
             "coarse_anchor_min_separation_sec": ANCHOR_MIN_SEPARATION_SEC,
+            "fixed_control_density_fps": OUTPUT_VARIANTS["mid"],
             "coarse_windows_source": "sparse_query_frame_scores; independent of B0 final frame_idx",
-            "short_medium_policy": "copy B0 exactly",
+            "scope": args.scope,
+            "question_ids": sorted(expected_ids),
+            "short_medium_policy": "not rerun; unchanged frozen B0",
             "long_video_policy": "global sparse stream plus density-conditioned local windows",
             "scoring_policy": "reuse B0 graph and retrieval scoring",
             "frame_budget": 32,
             "answer_or_task_label_used_for_sampling": False,
             "seed": base.BASE_SEED,
+            "split": split,
         }
         write_json(output_dir / "config.json", config)
         write_json(output_dir / "manifest.json", {
@@ -278,22 +344,29 @@ def main() -> int:
             "cuda_visible_devices": args.gpus, "input_shards": shard_paths,
             "b0_annotation": str(base.BASELINE_ANNOTATION),
             "parsed_annotation": str(base.PARSED_ANNOTATION),
+            "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "config": str(output_dir / "config.json"),
         })
         state["status"] = "selecting"
         write_json(status_path, state)
-        with (output_dir / "selection.log").open("w", encoding="utf-8") as log:
-            log.write(json.dumps({"stage": "E1c", "status": "selecting", "started_at_utc": state["started_at_utc"]}) + "\n")
+        print(f"[{now()}] selecting {len(expected_ids)} questions from {len(groups)} videos on {args.gpus}", flush=True)
         mp.spawn(_worker, args=(shard_paths, str(output_dir), str(base.VIDEO_ROOT),
-                                str(base.SUBTITLE_ROOT), str(status_path)), nprocs=WORLD_SIZE)
-        for name in [*OUTPUT_VARIANTS, ADAPTIVE_NAME]:
-            rows = _merge(output_dir, name)
+                                str(base.SUBTITLE_ROOT)), nprocs=world_size)
+        fingerprints = {}
+        for name in VARIANTS:
+            rows = _merge(output_dir, name, world_size)
             _validate(rows, expected_ids)
+            for row in rows:
+                diag = row["e1_diagnostics"]
+                fingerprint = (diag["coarse_windows"], diag["global_anchor_count"])
+                if not fingerprint[0] or fingerprints.setdefault(str(row["question_id"]), fingerprint) != fingerprint:
+                    raise ValueError(f"Candidate anchors differ for {row['question_id']}")
             write_json(output_dir / name / "val_qa_selected.json", rows)
         for shard in shard_paths:
             Path(shard).unlink(missing_ok=True)
         write_json(status_path, {**state, "status": "selection_passed", "completed_at_utc": now(),
-                                 "question_count": 2700})
+                                 "question_count": len(expected_ids)})
+        print(f"[{now()}] selection passed for {len(expected_ids)} questions", flush=True)
         return 0
     except BaseException as error:
         write_json(status_path, {**state, "status": "failed", "completed_at_utc": now(), "error": str(error)})

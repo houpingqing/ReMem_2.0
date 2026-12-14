@@ -92,9 +92,15 @@ def _insert_graph(conn: sqlite3.Connection, video_id: str, video_name: str, dura
          for i, (frame_id, feature) in enumerate(zip(graph["frame_ids"], frame_features))],
     )
     for node in graph["nodes"]:
-        summary, summary_model = summaries[node["event_id"]]
-        summary_feature, _ = clip_model.get_pooled_features(summary, None)
-        summary_feature = summary_feature.detach().float().cpu().numpy()[0]
+        if summaries is None:
+            summary, summary_model = "", "none"
+            summary_feature = np.empty((0,), dtype=np.float32)
+            summary_status = "skipped"
+        else:
+            summary, summary_model = summaries[node["event_id"]]
+            summary_feature, _ = clip_model.get_pooled_features(summary, None)
+            summary_feature = summary_feature.detach().float().cpu().numpy()[0]
+            summary_status = "generated"
         subtitle_feature = node["subtitle_feature"]
         conn.execute(
             "INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -102,7 +108,7 @@ def _insert_graph(conn: sqlite3.Connection, video_id: str, video_name: str, dura
              pack_vector(node["visual_feature"]), summary, pack_vector(summary_feature),
              pack_vector(subtitle_feature) if subtitle_feature is not None else None,
              str(node["subtitle_text"]), json.dumps(node["subtitle_cues"], ensure_ascii=False),
-             summary_model, "generated"),
+             summary_model, summary_status),
         )
         conn.executemany(
             "INSERT INTO event_frames VALUES(?,?,?,?)",
@@ -125,14 +131,17 @@ def _insert_graph(conn: sqlite3.Connection, video_id: str, video_name: str, dura
 
 def _worker(rank, world_size, shard_paths, shard_dbs, video_root, subtitle_root,
             clip_name, qwen_path, penalty, min_event_samples, boundary_stride,
-            long_video_threshold, long_video_stride, base_db):
+            long_video_threshold, long_video_stride, base_db, skip_summaries):
     torch.cuda.set_device(rank)
     torch.set_grad_enabled(False)
     logging.basicConfig(level=logging.INFO, format=f"[GPU {rank}] %(asctime)s %(levelname)s %(message)s")
     clip_model = __import__("encoder").CLIPDoubleTower(model_name=clip_name)
     clip_model.clip.to(f"cuda:{rank}").eval()
     clip_model.device = torch.device(f"cuda:{rank}")
-    qwen, processor = _load_summarizer(qwen_path, rank)
+    if skip_summaries:
+        qwen, processor = None, None
+    else:
+        qwen, processor = _load_summarizer(qwen_path, rank)
 
     shard_path = shard_paths[rank]
     shard_db = shard_dbs[rank]
@@ -171,15 +180,18 @@ def _worker(rank, world_size, shard_paths, shard_dbs, video_root, subtitle_root,
             min_event_samples=min_event_samples,
             boundary_stride=max(1, boundary_stride // sample_stride),
         )
-        summaries = {}
-        for node in graph["nodes"]:
-            summaries[node["event_id"]] = _summarize_event(qwen, processor, frames, node)
+        summaries = None
+        if not skip_summaries:
+            summaries = {}
+            for node in graph["nodes"]:
+                summaries[node["event_id"]] = _summarize_event(qwen, processor, frames, node)
         with conn:
             _insert_graph(conn, video_id, row["video_name"], duration, sample_stride, len(cues),
                           frames, graph, summaries, clip_model)
         existing.add(video_id)
         LOG.info("video=%s stride=%ds frames=%d events=%d edges=%d summaries=%d",
-                 video_id, sample_stride, len(features), len(graph["nodes"]), len(graph["edges"]), len(summaries))
+                 video_id, sample_stride, len(features), len(graph["nodes"]), len(graph["edges"]),
+                 0 if summaries is None else len(summaries))
         del frames, features, graph, summaries
         torch.cuda.empty_cache()
     conn.close()
@@ -225,6 +237,8 @@ def main():
     parser.add_argument("--long-video-threshold", type=float, default=1200.0)
     parser.add_argument("--long-video-stride", type=int, default=1)
     parser.add_argument("--base-db", default="", help="Reuse videos shorter than the long-video threshold from an existing SQLite memory database")
+    parser.add_argument("--skip-summaries", action="store_true",
+                        help="Store the 1 FPS event graph without running the optional Qwen event summarizer")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if not torch.cuda.is_available():
@@ -249,7 +263,8 @@ def main():
         _worker,
         args=(world_size, shard_paths, [str(p) for p in shard_dbs], args.video_root, args.subtitle_root,
               args.clip_model, args.qwen_model, args.pelt_penalty, args.min_event_samples,
-              args.boundary_stride, args.long_video_threshold, args.long_video_stride, args.base_db),
+              args.boundary_stride, args.long_video_threshold, args.long_video_stride, args.base_db,
+              args.skip_summaries),
         nprocs=world_size,
     )
     output_db = Path(args.output_db)
@@ -265,7 +280,7 @@ def main():
         "long_video_stride_sec": args.long_video_stride,
         "base_database": str(Path(args.base_db).resolve()) if args.base_db else None,
         "clip_model": args.clip_model,
-        "summary_model": "qwen3_vl_8b",
+        "summary_model": "none" if args.skip_summaries else "qwen3_vl_8b",
         "summary_prompt_version": "event_summary_v1",
     })
     logging.info("Merged %d video memories into %s", len(groups), output_db)

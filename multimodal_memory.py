@@ -77,6 +77,7 @@ def build_event_graph(
     boundary_stride: int = 5,
     visual_neighbors: int = 3,
     subtitle_neighbors: int = 2,
+    boundary_offsets: list[int] | None = None,
 ) -> dict:
     """Build event nodes with subtitle/frame data as attributes, not nodes."""
     features = _unit_rows(np.asarray(frame_features))
@@ -89,17 +90,23 @@ def build_event_graph(
     if np.any(np.diff(times) < 0):
         raise ValueError("frame features and timestamps must be in chronological order")
 
-    bounds = detect_event_boundaries(
-        features,
-        penalty=penalty,
-        min_size=min_event_samples,
-        temporal_stride=boundary_stride,
-    )
+    bounds = boundary_offsets
+    if bounds is None:
+        bounds = detect_event_boundaries(
+            features, penalty=penalty, min_size=min_event_samples, temporal_stride=boundary_stride,
+        )
+    elif not bounds or bounds[0] != 0 or bounds[-1] != len(times) or any(
+        left >= right for left, right in zip(bounds, bounds[1:])
+    ):
+        raise ValueError("Event offsets must partition the frame sequence")
     intervals = []
     event_ranges = []
     for start, end in zip(bounds[:-1], bounds[1:]):
         start_sec = float(times[start])
         end_sec = float(min(duration_sec, times[end - 1] + 1.0))
+        if boundary_offsets is not None:
+            start_sec = float((times[start - 1] + times[start]) / 2) if start else 0.0
+            end_sec = float((times[end - 1] + times[end]) / 2) if end < len(times) else duration_sec
         if end_sec <= start_sec:
             end_sec = min(float(duration_sec), start_sec + 1.0)
         intervals.append((start_sec, end_sec))

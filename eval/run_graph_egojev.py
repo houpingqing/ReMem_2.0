@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import sys
 import tempfile
+import time
 import traceback
 
 import numpy as np
@@ -19,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from eval.run_egojev_selection import (
     COARSE_COUNT, FRAME_BUDGET, MODEL_PATH, REFINED_WINDOWS, VIDEO_ROOT,
-    WINDOW_COUNT, _decode, _readout, check_gpus, combine_coarse_fine,
+    WINDOW_COUNT, _decode, _gpu_report, _readout, check_gpus, combine_coarse_fine,
     groups, normalize, quantile_times, sha, write_json,
 )
 
@@ -30,6 +31,8 @@ SUBDIVISIONS = COARSE_COUNT * WINDOW_COUNT
 GRAPH_WEIGHT = 0.30
 NEARBY_SECONDS = 2.0
 DUPLICATE_COSINE = 0.97
+LONG_THRESHOLD_SECONDS = 1200
+CONTEXT_BOUNDARY = {"stride_seconds": 5, "context_samples": 3, "min_contrast": 0.08}
 
 
 def event_prior(nodes, scores, duration):
@@ -129,13 +132,10 @@ def choose_frames(reader, fps, duration, probability, context_times, coverage, c
     return sorted(frame_ids[idx] for idx in kept), len(deferred)
 
 
-def build_graph(reader, video_id, duration, fps, clip):
+def graph_samples(reader, duration, fps, clip, stride, *, batch_size=32):
     from PIL import Image
     from frame_select_v2 import _encode_frames
-    from multimodal_memory import build_event_graph
-    from subtitle_utils import parse_srt
 
-    stride = 30 if duration >= 1200 else 1
     if stride == 1:
         timestamps = np.arange(max(1, int(duration)), dtype=float)
         ids = (timestamps * fps).astype(int).clip(0, len(reader) - 1)
@@ -143,15 +143,36 @@ def build_graph(reader, video_id, duration, fps, clip):
         ids = np.arange(0, len(reader), max(1, round(fps * stride)))
         timestamps = ids / fps
     vectors = []
-    for start in range(0, len(ids), 32):
-        images = [Image.fromarray(frame) for frame in reader.get_batch(ids[start:start + 32].tolist()).asnumpy()]
-        vectors.append(_encode_frames(images, clip, batch_size=32))
+    for start in range(0, len(ids), batch_size):
+        images = [Image.fromarray(frame) for frame in reader.get_batch(ids[start:start + batch_size].tolist()).asnumpy()]
+        vectors.append(_encode_frames(images, clip, batch_size=batch_size))
+    return np.concatenate(vectors), ids, timestamps
+
+
+def build_graph(reader, video_id, duration, fps, clip, boundary_mode="legacy", *, question_evidence=False):
+    from event_boundary import detect_context_boundaries
+    from multimodal_memory import build_event_graph
+    from subtitle_utils import parse_srt
+
+    long_video = duration >= LONG_THRESHOLD_SECONDS
+    use_context = question_evidence or (boundary_mode == "long-context" and long_video)
+    stride = (CONTEXT_BOUNDARY["stride_seconds"] if use_context else 30) if long_video else 1
+    vectors, ids, timestamps = graph_samples(reader, duration, fps, clip, stride,
+                                             batch_size=8 if question_evidence else 32)
+    offsets = None
+    if use_context:
+        settings = {key: value for key, value in CONTEXT_BOUNDARY.items() if key != "stride_seconds"}
+        offsets = detect_context_boundaries(vectors, **settings)
     subtitle = SUBTITLES / f"{video_id}.srt"
     cues = parse_srt(subtitle, duration) if subtitle.is_file() else []
-    return build_event_graph(
-        np.concatenate(vectors), ids, timestamps, cues, clip, duration_sec=duration,
+    graph = build_event_graph(
+        vectors, ids, timestamps, cues, clip, duration_sec=duration,
         penalty=5.0, min_event_samples=5, boundary_stride=max(1, 5 // stride),
+        boundary_offsets=offsets,
     )
+    if question_evidence:
+        graph["transcript"] = cues
+    return graph
 
 
 def select_question(row, reader, fps, duration, graph, coarse_images, model, processor, tokenizer, device, clip):
@@ -215,8 +236,12 @@ def restore_shard(path, shard):
     return restored
 
 
-def worker(rank, shards, output, gpu_ids, completed):
-    if completed[rank] == len(shards[rank]):
+def worker(rank, shards, output, gpu_ids, completed, boundary_mode, selection_mode):
+    pending_shards = [
+        index for index in range(rank, len(shards), len(gpu_ids))
+        if completed[index] < len(shards[index])
+    ]
+    if not pending_shards:
         return
     import torch
     from decord import VideoReader, cpu
@@ -235,45 +260,105 @@ def worker(rank, shards, output, gpu_ids, completed):
     ).eval()
     processor = AutoProcessor.from_pretrained(MODEL_PATH, local_files_only=True)
     tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, local_files_only=True)
-    with (Path(output) / f"worker_{rank}.jsonl").open("a", encoding="utf-8", buffering=1) as handle:
-        for index, rows in enumerate(shards[rank][completed[rank]:], completed[rank] + 1):
-            video_id = rows[0]["videoID"]
-            reader = VideoReader(str(VIDEO_ROOT / rows[0]["video_name"]), ctx=cpu(0), num_threads=1)
-            fps = float(reader.get_avg_fps())
-            if fps <= 0 or len(reader) == 0:
-                raise ValueError(f"Invalid video {video_id}")
-            duration = len(reader) / fps
-            graph = build_graph(reader, video_id, duration, fps, clip)
-            coarse_images, _, _ = _decode(reader, fps, duration, np.arange(COARSE_COUNT))
-            selected = [
-                select_question(row, reader, fps, duration, graph, coarse_images, model, processor, tokenizer, device, clip)
-                for row in rows
-            ]
-            handle.write(json.dumps(selected, ensure_ascii=False) + "\n")
-            print(f"[GPU {gpu_ids[rank]}] {index}/{len(shards[rank])} videos | {video_id} | {len(graph['nodes'])} events", flush=True)
-            del reader, coarse_images, graph, selected
+    question_evidence = selection_mode in {"question-evidence", "question-evidence-adaptive"}
+    if question_evidence:
+        from eval.question_evidence import TranscriptIndex, select_question as select_from_index
+
+    for shard_index in pending_shards:
+        shard = shards[shard_index]
+        start = completed[shard_index]
+        with (Path(output) / f"worker_{shard_index}.jsonl").open("a", encoding="utf-8", buffering=1) as handle:
+            for index, rows in enumerate(shard[start:], start + 1):
+                video_id = rows[0]["videoID"]
+                reader = VideoReader(str(VIDEO_ROOT / rows[0]["video_name"]), ctx=cpu(0), num_threads=1)
+                fps = float(reader.get_avg_fps())
+                if fps <= 0 or len(reader) == 0:
+                    raise ValueError(f"Invalid video {video_id}")
+                duration = len(reader) / fps
+                graph = build_graph(reader, video_id, duration, fps, clip, boundary_mode,
+                                    question_evidence=question_evidence)
+                coarse_images, _, _ = _decode(reader, fps, duration, np.arange(COARSE_COUNT))
+                if question_evidence:
+                    transcript = TranscriptIndex.build(graph["transcript"], clip)
+                    selected = [
+                        select_from_index(row, reader, fps, duration, graph, transcript, coarse_images,
+                                          model, processor, tokenizer, device, clip,
+                                          adaptive=selection_mode == "question-evidence-adaptive")
+                        for row in rows
+                    ]
+                else:
+                    selected = [
+                        select_question(row, reader, fps, duration, graph, coarse_images, model,
+                                        processor, tokenizer, device, clip)
+                        for row in rows
+                    ]
+                handle.write(json.dumps(selected, ensure_ascii=False) + "\n")
+                print(f"[GPU {gpu_ids[rank]}] shard {shard_index}: {index}/{len(shard)} videos | "
+                      f"{video_id} | {len(graph['nodes'])} events", flush=True)
+                del reader, coarse_images, graph, selected
+
+
+def wait_for_requested_gpus(gpu_ids, allow_shared, state_file, state, next_stage):
+    while True:
+        try:
+            check_gpus(gpu_ids, allow_shared=allow_shared)
+        except RuntimeError as exc:
+            state.update(status="waiting_for_gpus", next_stage=next_stage, gpu_wait_reason=str(exc))
+            write_json(state_file, state)
+            print(f"Waiting for GPUs {gpu_ids} for {next_stage}: {exc}", flush=True)
+            time.sleep(30)
+        else:
+            state.pop("gpu_wait_reason", None)
+            return
+
+
+def wait_for_idle_gpus(state_file, state, next_stage):
+    while True:
+        idle = [
+            gpu for gpu, (used, utilization, free) in sorted(_gpu_report().items())
+            if used < 100 and utilization == 0 and free >= 32768
+        ]
+        if len(idle) >= 4:
+            return idle[:4]
+        state.update(status="waiting_for_gpus", next_stage=next_stage, idle_gpus=idle)
+        write_json(state_file, state)
+        print(f"Waiting for four idle GPUs for {next_stage}; currently idle: {idle}", flush=True)
+        time.sleep(60)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--gpus", required=True, help="Comma-separated physical GPU IDs")
+    parser.add_argument("--gpus", required=True, help="One to four physical GPU IDs, or auto for four idle GPUs")
+    parser.add_argument("--wait-for-gpus", action="store_true",
+                        help="Wait until explicitly selected GPUs have sufficient capacity")
+    parser.add_argument("--allow-shared-gpus", action="store_true",
+                        help="Allow explicitly selected GPUs to be shared if sufficient memory is free")
     parser.add_argument("--resume-from", type=Path, help="Reuse completed selections from an earlier run")
+    parser.add_argument("--boundary-mode", choices=["legacy", "long-context"], default="legacy")
+    parser.add_argument("--selection-mode",
+                        choices=["graph-egojev", "question-evidence", "question-evidence-adaptive"],
+                        default="graph-egojev")
     args = parser.parse_args()
 
     from eval.run_egojev_experiment import evaluate, now, snapshot_evaluator
 
-    gpu_ids = [int(value) for value in args.gpus.split(",")]
-    if len(gpu_ids) != 4 or len(set(gpu_ids)) != 4:
-        parser.error("Specify four distinct GPUs")
-    check_gpus(gpu_ids)
+    auto_gpus = args.gpus == "auto"
+    if auto_gpus and args.allow_shared_gpus:
+        parser.error("--allow-shared-gpus requires explicit GPU IDs")
+    gpu_ids = [] if auto_gpus else [int(value) for value in args.gpus.split(",")]
+    if not auto_gpus:
+        if not 1 <= len(gpu_ids) <= 4 or len(set(gpu_ids)) != len(gpu_ids):
+            parser.error("Specify one to four distinct GPUs")
+        if not args.wait_for_gpus:
+            check_gpus(gpu_ids, allow_shared=args.allow_shared_gpus)
     output = args.output.resolve()
     rows = json.loads(LABELS.read_text(encoding="utf-8"))
     order = {row["question_id"]: index for index, row in enumerate(rows)}
     if len(order) != len(rows) or len(rows) != 2700:
         raise ValueError("Expected exactly 2700 unique VideoMME questions")
     video_groups = groups(rows)
-    shards = [video_groups[rank::len(gpu_ids)] for rank in range(len(gpu_ids))]
+    shards = [video_groups[rank::4] for rank in range(4)]
     manifest = {
         "source_annotation": str(LABELS), "source_sha256": sha(LABELS),
         "graph": {"source": "original videos and SRT", "long_stride_seconds": 30, "pelt_penalty": 5.0},
@@ -282,6 +367,16 @@ def main():
                       "duplicate_cosine": DUPLICATE_COSINE},
         "answer_model": MODEL_PATH,
     }
+    question_evidence = args.selection_mode in {"question-evidence", "question-evidence-adaptive"}
+    if args.boundary_mode == "long-context" or question_evidence:
+        manifest["graph"]["long_context_boundaries"] = {
+            "duration_threshold_seconds": LONG_THRESHOLD_SECONDS, **CONTEXT_BOUNDARY,
+        }
+    if question_evidence:
+        adaptive = args.selection_mode == "question-evidence-adaptive"
+        manifest["selection"] = {"strategy": args.selection_mode, "version": 2 if adaptive else 1,
+                                 "budget": FRAME_BUDGET}
+        manifest["graph"]["context_boundaries_for_short_and_medium"] = True
     restored = [[] for _ in shards]
     if args.resume_from:
         source = args.resume_from.resolve()
@@ -300,19 +395,29 @@ def main():
             handle.writelines(records)
     state = {"status": "selecting", "started_at_utc": now(), "gpus": gpu_ids,
              "videos": len(video_groups), "questions": len(rows), "pid": os.getpid(),
-             "resumed_videos": sum(completed)}
+             "resumed_videos": sum(completed), "allow_shared_gpus": args.allow_shared_gpus}
     state_file = output / "status.json"
     write_json(state_file, state)
     write_json(output / "manifest.json", manifest)
     print(f"Selection: restored {sum(completed)}/{len(video_groups)} videos; GPUs {gpu_ids}", flush=True)
-    os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
     os.environ["HF_HUB_OFFLINE"] = "1"
 
     try:
-        import torch.multiprocessing as mp
-
+        if auto_gpus:
+            gpu_ids = wait_for_idle_gpus(state_file, state, "selection")
+        elif args.wait_for_gpus:
+            wait_for_requested_gpus(gpu_ids, args.allow_shared_gpus, state_file, state, "selection")
+        state.update(status="selecting", gpus=gpu_ids)
+        state.pop("next_stage", None)
+        state.pop("idle_gpus", None)
+        write_json(state_file, state)
+        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, gpu_ids))
+        print(f"Selection GPUs: {gpu_ids}", flush=True)
         if any(done < len(shard) for done, shard in zip(completed, shards)):
-            mp.spawn(worker, args=(shards, str(output), gpu_ids, completed), nprocs=len(shards), join=True)
+            import torch.multiprocessing as mp
+
+            mp.spawn(worker, args=(shards, str(output), gpu_ids, completed, args.boundary_mode, args.selection_mode),
+                     nprocs=len(gpu_ids), join=True)
         selected = []
         for rank in range(len(shards)):
             with (output / f"worker_{rank}.jsonl").open(encoding="utf-8") as handle:
@@ -323,9 +428,17 @@ def main():
         selected.sort(key=lambda row: order[row["question_id"]])
         annotation = output / "val_qa_selected.json"
         write_json(annotation, selected)
-        state.update(status="evaluating", annotation=str(annotation), annotation_sha256=sha(annotation))
+        state.update(annotation=str(annotation), annotation_sha256=sha(annotation))
+        if auto_gpus:
+            gpu_ids = wait_for_idle_gpus(state_file, state, "evaluation")
+        elif args.wait_for_gpus:
+            wait_for_requested_gpus(gpu_ids, args.allow_shared_gpus, state_file, state, "evaluation")
+        else:
+            check_gpus(gpu_ids, allow_shared=args.allow_shared_gpus)
+        state.update(status="evaluating", evaluation_gpus=gpu_ids)
+        state.pop("next_stage", None)
+        state.pop("idle_gpus", None)
         write_json(state_file, state)
-        check_gpus(gpu_ids)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -334,6 +447,17 @@ def main():
             snapshot_evaluator(evaluator)
             with (output / "experiment.log").open("w", encoding="utf-8", buffering=1) as log:
                 report = evaluate(annotation, output / "evaluation", gpu_ids, evaluator, None, log, port=port)
+        if args.selection_mode == "question-evidence-adaptive":
+            reference = ROOT / "results/graph_egojev/question_evidence_001/report.json"
+            if reference.is_file():
+                previous = json.loads(reference.read_text())
+                report["vs_question_evidence_v1_pp"] = {
+                    name: value - previous["accuracy_percent"][name]
+                    for name, value in report["accuracy_percent"].items()
+                }
+                report["vs_question_evidence_v1_pp"]["overall"] = (
+                    report["overall_accuracy_percent"] - previous["overall_accuracy_percent"]
+                )
         write_json(output / "report.json", report)
         state.update(status="completed", completed_at_utc=now(), report=str(output / "report.json"),
                      accuracy_percent=report["accuracy_percent"], overall_accuracy_percent=report["overall_accuracy_percent"])
